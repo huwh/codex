@@ -4,6 +4,7 @@ set -euo pipefail
 [[ "$GITHUB_REPOSITORY" == huwh/codex && "$GITHUB_REF" == refs/heads/compact ]]
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$UPSTREAM" =~ ^[0-9a-f]{40}$ ]]
 [[ "$TAG" == "v$VERSION-compact."* && "${TAG##*.}" =~ ^[1-9][0-9]*$ ]]
+export GH_REPO="$GITHUB_REPOSITORY"
 archive=codex-compact-aarch64-apple-darwin.tar.gz
 test -s "dist/$archive"
 cp patches/compact-v3.patch dist/
@@ -14,6 +15,15 @@ git fetch --no-tags --depth=1 https://github.com/openai/codex.git "$UPSTREAM"
 export GIT_INDEX_FILE="$RUNNER_TEMP/compact-release.index"
 git read-tree "$UPSTREAM"
 git apply --cached patches/compact-v3.patch
+# A release must never introduce or update a workflow in this fork. Compare
+# against the original fork branch, without changing that branch or its files.
+git fetch --no-tags --depth=1 origin refs/heads/main
+workflow_note=''
+if [[ "$(git ls-tree FETCH_HEAD .github/workflows)" != "$(git ls-tree "$UPSTREAM" .github/workflows)" ]]; then
+  git ls-files -z -- .github/workflows/ | git update-index --force-remove -z --stdin
+  workflow_note='The source tag omits upstream workflow definitions that differ from the fork snapshot. Application code is unaffected.'
+  echo "::notice::$workflow_note"
+fi
 git diff --cached --check "$UPSTREAM"
 tree=$(git write-tree)
 existing=$(git ls-remote --tags origin "refs/tags/$TAG" | cut -f1)
@@ -34,6 +44,8 @@ Unofficial CLI build for Apple Silicon, based on [rust-v$VERSION](https://github
 Local compaction keeps tool schemas, requests no tool calls, validates new summaries and retries without tools once for supported failure cases. Remote compaction is unchanged.
 
 The archive contains the standalone codex-compact executable and license notices. It is ad-hoc signed, without Apple notarization. Verify SHA256SUMS before use. The CLI reports its upstream version. Install separately from official clients.
+
+$workflow_note
 
 [Release workflow](https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID) · [Build scripts](https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_SHA)
 EOF
