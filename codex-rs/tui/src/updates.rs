@@ -25,6 +25,10 @@ use crate::version::CODEX_CLI_VERSION;
 pub(crate) use crate::updates_cache::dismiss_version;
 
 pub fn get_upgrade_version(config: &Config) -> Option<String> {
+    // Compact releases are updated explicitly. Do not offer the upstream installer.
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        return None;
+    }
     if !config.check_for_update_on_startup || is_source_build_version(CODEX_CLI_VERSION) {
         return None;
     }
