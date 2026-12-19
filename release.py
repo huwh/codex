@@ -11,7 +11,12 @@ import tomllib
 HERE = Path(__file__).resolve().parent
 REPO = "huwh/codex"
 UPSTREAM = "openai/codex"
-REVISION = 1
+PATCHES = [
+    HERE / "patches" / name for name in ("compact-v3.patch", "compact-update.patch")
+]
+# Read the revision from the version compiled into the standalone updater.
+(REVISION_TEXT,) = re.findall(r'\+compact\.([1-9][0-9]*)"\);', PATCHES[1].read_text())
+REVISION = int(REVISION_TEXT)
 STABLE = r"(\d+)\.(\d+)\.(\d+)"
 SHA = r"[0-9a-f]{40}"
 
@@ -63,9 +68,8 @@ def prepare(version, commit):
     workspace = tomllib.loads(Path("codex-rs/Cargo.toml").read_text())["workspace"]
     if workspace["package"]["version"] != version:
         raise ValueError("Upstream manifest version mismatch")
-    patch = HERE / "patches/compact-v3.patch"
-    subprocess.run(["git", "apply", "--index", "--check", patch], check=True)
-    subprocess.run(["git", "apply", "--index", patch], check=True)
+    subprocess.run(["git", "apply", "--index", "--check", *PATCHES], check=True)
+    subprocess.run(["git", "apply", "--index", *PATCHES], check=True)
     subprocess.run(["git", "diff", "--cached", "--check"], check=True)
 
 

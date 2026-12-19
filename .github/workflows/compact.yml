@@ -76,6 +76,7 @@ jobs:
           toolchain=$(python3 -c "import tomllib; print(tomllib.load(open('rust-toolchain.toml','rb'))['toolchain']['channel'])")
           rustup toolchain install "$toolchain" --profile minimal
           export RUSTUP_TOOLCHAIN="$toolchain"
+          echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
           export STABLE_GIT_COMMIT="$UPSTREAM"
           cargo build --locked --release -p codex-cli --bin codex
           mkdir ../bundle
@@ -84,16 +85,18 @@ jobs:
         run: |
           set -euo pipefail
           export COMPACT_BIN="$PWD/bundle/codex-compact"
+          chmod 755 "$COMPACT_BIN"
           codesign --force --sign - "$COMPACT_BIN"
           codesign --verify --strict "$COMPACT_BIN"
           lipo "$COMPACT_BIN" -verify_arch arm64
-          "$COMPACT_BIN" --version | grep -Fx "codex-cli $VERSION"
+          "$COMPACT_BIN" --version | grep -Fx "codex-cli $VERSION+compact.${TAG##*.}"
+          python3 -B .compact-ci/checks/test_update.py
           python3 -B .compact-ci/checks/run_suite.py
       - name: Package the tested executable and notices
         run: |
           set -euo pipefail
           cp LICENSE NOTICE bundle/
-          printf '\nUnofficial Codex Compact %s. Local compaction was modified.\n' "$TAG" >> bundle/NOTICE
+          printf '\nUnofficial Codex Compact %s. Local compaction and manual updates were modified.\n' "$TAG" >> bundle/NOTICE
           COPYFILE_DISABLE=1 tar -czf codex-compact-aarch64-apple-darwin.tar.gz -C bundle codex-compact LICENSE NOTICE
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
