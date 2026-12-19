@@ -10,6 +10,8 @@ The default `compact` branch contains the compaction and updater patches, releas
 
 Daily at 01:23 UTC, the workflow checks the latest upstream stable release. It skips published versions, pre-releases and downgrades. Only the latest stable at check time is built. A patch conflict, build error or test failure stops publication. To refresh an existing upstream version after a patch change, bump the `+compact.N` suffix of `VERSION` in `patches/compact-update.patch` and run the workflow on `compact`.
 
+The macOS job restores Cargo registry and Git sources and compiled third-party dependencies using a pinned [rust-cache](https://github.com/Swatinem/rust-cache/tree/d1527c8f67ef9af357290475d4af4b0fab8f12e0) action. It excludes Cargo's bin directory, workspace crates, and the shipped executable. Cached data is shared across compatible builds. Only successful scheduled builds or owner-dispatched runs of the release workflow on `compact` can save it. A no-change check skips the entire build. The job summary reports the number of third-party compiler artifacts Cargo marked fresh and the duration of the Cargo build.
+
 Download the archive and `SHA256SUMS` from the same release. In a new directory run
 
 ```sh

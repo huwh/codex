@@ -13,7 +13,10 @@ concurrency:
 
 jobs:
   check:
-    if: github.repository == 'huwh/codex' && github.ref == 'refs/heads/compact'
+    if: >-
+      github.repository == 'huwh/codex' &&
+      github.ref == 'refs/heads/compact' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -69,16 +72,50 @@ jobs:
         with:
           target: aarch64-apple-darwin
       - run: python3 .github/scripts/prebuilt_v8_source.py
-      - name: Compile standalone CLI
+      - name: Install pinned Rust toolchain
         working-directory: codex-rs
         run: |
           set -euo pipefail
           toolchain=$(python3 -c "import tomllib; print(tomllib.load(open('rust-toolchain.toml','rb'))['toolchain']['channel'])")
           rustup toolchain install "$toolchain" --profile minimal
-          export RUSTUP_TOOLCHAIN="$toolchain"
           echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
+      # Never cache release executables, workspace crates or Cargo credentials.
+      - name: Restore Cargo sources and compiled dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: compact-release-v1
+          key: macos-15-${{ hashFiles('codex-rs/rust-toolchain.toml', 'codex-rs/.cargo/config.toml') }}
+          workspaces: codex-rs -> target
+          cache-bin: 'false'
+          cache-targets: 'true'
+          cache-all-crates: 'false'
+          cache-workspace-crates: 'false'
+          cache-on-failure: 'false'
+          save-if: >-
+            ${{ github.workflow_ref == 'huwh/codex/.github/workflows/compact.yml@refs/heads/compact' &&
+                (github.event_name == 'schedule' ||
+                 (github.event_name == 'workflow_dispatch' && github.actor == 'huwh' &&
+                  github.triggering_actor == 'huwh')) }}
+      - name: Compile standalone CLI
+        working-directory: codex-rs
+        run: |
+          set -euo pipefail
           export STABLE_GIT_COMMIT="$UPSTREAM"
-          cargo build --locked --release -p codex-cli --bin codex
+          start=$SECONDS
+          cargo build --locked --release -p codex-cli --bin codex --message-format=json-render-diagnostics > "$RUNNER_TEMP/artifacts.jsonl"
+          python3 - "$RUNNER_TEMP/artifacts.jsonl" "$((SECONDS - start))" <<'PYTHON'
+          import json, os, sys
+          fresh = total = 0
+          with open(sys.argv[1]) as messages:
+              for msg in map(json.loads, messages):
+                  if msg["reason"] == "compiler-artifact" and msg["package_id"].startswith(("registry+", "git+")):
+                      total += 1
+                      fresh += int(msg["fresh"])
+          report = f"Cargo reused {fresh}/{total} third-party artifacts. Build time {sys.argv[2]} s."
+          print(report)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              print(report, file=summary)
+          PYTHON
           mkdir ../bundle
           cp target/release/codex ../bundle/codex-compact
       - name: Verify binary and exercise local compaction
