@@ -1,0 +1,2 @@
+# A space alone can be a context line in a unified diff.
+*.patch -whitespace

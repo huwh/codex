@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Run only in the isolated publisher. Do not execute downloaded artifacts or upstream code.
+set -euo pipefail
+[[ "$GITHUB_REPOSITORY" == huwh/codex && "$GITHUB_REF" == refs/heads/compact ]]
+[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$UPSTREAM" =~ ^[0-9a-f]{40}$ ]]
+[[ "$TAG" == "v$VERSION-compact."* && "${TAG##*.}" =~ ^[1-9][0-9]*$ ]]
+archive=codex-compact-aarch64-apple-darwin.tar.gz
+test -s "dist/$archive"
+cp patches/compact-v3.patch dist/
+(cd dist && sha256sum "$archive" compact-v3.patch > SHA256SUMS)
+# Recreate the tag from trusted patch text and the pinned upstream tree.
+# Only the temporary index changes, never the publishing checkout.
+git fetch --no-tags --depth=1 https://github.com/openai/codex.git "$UPSTREAM"
+export GIT_INDEX_FILE="$RUNNER_TEMP/compact-release.index"
+git read-tree "$UPSTREAM"
+git apply --cached patches/compact-v3.patch
+git diff --cached --check "$UPSTREAM"
+tree=$(git write-tree)
+existing=$(git ls-remote --tags origin "refs/tags/$TAG" | cut -f1)
+if [[ -n "$existing" ]]; then
+  git fetch --no-tags --depth=2 origin "refs/tags/$TAG"
+  test "$(git rev-parse 'FETCH_HEAD^{tree}')" = "$tree"
+  test "$(git rev-parse 'FETCH_HEAD^')" = "$UPSTREAM"
+else
+  export GIT_AUTHOR_NAME='github-actions[bot]' GIT_AUTHOR_EMAIL='41898282+github-actions[bot]@users.noreply.github.com'
+  export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+  patched=$(git commit-tree "$tree" -p "$UPSTREAM" -m "Apply local compaction patch for $TAG")
+  git push origin "$patched:refs/tags/$TAG"
+fi
+unset GIT_INDEX_FILE
+cat > "$RUNNER_TEMP/notes.md" <<EOF
+Unofficial CLI build for Apple Silicon, based on [rust-v$VERSION](https://github.com/openai/codex/commit/$UPSTREAM).
+
+Local compaction keeps tool schemas, requests no tool calls, validates new summaries and retries without tools once for supported failure cases. Remote compaction is unchanged.
+
+The archive contains the standalone codex-compact executable and license notices. It is ad-hoc signed, without Apple notarization. Verify SHA256SUMS before use. The CLI reports its upstream version. Install separately from official clients.
+
+[Release workflow](https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID) · [Build scripts](https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_SHA)
+EOF
+# Recover an interrupted upload without ever overwriting a published release.
+if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft); then
+  test "$draft" = true || { echo "Already published $TAG"; exit 0; }
+else
+  gh release create "$TAG" --verify-tag --draft --title "Codex Compact $TAG" --notes-file "$RUNNER_TEMP/notes.md"
+fi
+gh release upload "$TAG" "dist/$archive" dist/compact-v3.patch dist/SHA256SUMS --clobber
+gh release edit "$TAG" --draft=false --latest --notes-file "$RUNNER_TEMP/notes.md"
+gh release view "$TAG" --json url,tagName,isDraft,assets --jq '{url,tagName,isDraft,assets:[.assets[].name]}'
