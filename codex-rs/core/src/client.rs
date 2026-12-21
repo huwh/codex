@@ -45,6 +45,7 @@ use crate::PromptCacheKey;
 use crate::UsageAttributionPolicy;
 use crate::tools::ExecutedToolCalls;
 use async_channel::Sender;
+use codex_analytics::CompactionImplementation;
 use codex_api::AgentIdentityTelemetry;
 use codex_api::ApiError;
 use codex_api::AuthProvider;
@@ -1498,11 +1499,19 @@ impl ModelClient {
                 }
             }
         }
+        // Local summaries keep the tool schemas for cache reuse, but must not
+        // invoke them. Remote compaction and ordinary turns are unchanged.
+        let summary_only = !prompt.tools.is_empty()
+            && matches!(
+                responses_metadata.request_kind,
+                Some(CodexResponsesRequestKind::Compaction(meta))
+                    if matches!(meta.implementation(), CompactionImplementation::Responses)
+            );
         let request = ResponsesApiRequest {
             model: model_info.slug.clone(),
             input,
             tools,
-            tool_choice: "auto".to_string(),
+            tool_choice: if summary_only { "none" } else { "auto" }.to_string(),
             parallel_tool_calls: prompt.parallel_tool_calls && !model_info.use_responses_lite,
             reasoning: Some(reasoning),
             store: false,

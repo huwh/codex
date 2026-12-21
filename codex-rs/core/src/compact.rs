@@ -33,7 +33,6 @@ use crate::session::FileAudioDurations;
 use crate::session::RequestEffortUsage;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
-use crate::session::turn::get_last_assistant_message_from_turn;
 use crate::session::turn_context::TurnContext;
 use crate::state::AutoCompactWindowIds;
 use codex_analytics::CodexCompactionEvent;
@@ -67,6 +66,8 @@ use codex_protocol::protocol::EventMsg;
 use codex_rollout_trace::InferenceTraceContext;
 use codex_utils_output_truncation::approx_token_count;
 use tracing::error;
+
+mod fallback;
 
 pub use codex_prompts::SUMMARIZATION_PROMPT;
 pub use codex_prompts::SUMMARY_PREFIX;
@@ -204,14 +205,26 @@ async fn run_compact_task_inner(
             return Err(error);
         }
     }
+    let mut audit = fallback::Audit::new(sess.thread_id.to_string());
     let result = run_compact_task_inner_impl(
         Arc::clone(&sess),
         step_context,
         replacement_step_context,
         world_state,
         compaction_metadata,
+        &mut audit,
     )
     .await;
+    audit.emit(
+        &turn_context,
+        phase,
+        if result.is_ok() {
+            "completed"
+        } else {
+            "failed"
+        },
+        result.as_ref().err(),
+    );
     let status = compaction_status_from_result(&result);
     let codex_error = result.as_ref().err();
     if result.is_ok() {
@@ -260,12 +273,14 @@ async fn run_compact_task_inner_impl(
     replacement_step_context: Arc<StepContext>,
     world_state: Arc<WorldState>,
     compaction_metadata: CompactionTurnMetadata,
+    audit: &mut fallback::Audit,
 ) -> CodexResult<String> {
     let turn_context = Arc::clone(&step_context.turn);
     let mut request = crate::hook_runtime::sampling::SamplingRequest::new(
         codex_hooks::SamplingKind::ForegroundCompaction,
     );
     let compaction_item = TurnItem::ContextCompaction(ContextCompactionItem::new());
+    audit.id = compaction_item.id();
     let defer_start = sess.defer_compaction_start(&turn_context, compaction_metadata.phase());
     if !defer_start {
         sess.emit_turn_item_started(&turn_context, &compaction_item)
@@ -308,7 +323,7 @@ async fn run_compact_task_inner_impl(
     // Reuse one client session so turn-scoped state (sticky routing and websocket incremental
     // request tracking) survives retries within this compact turn.
     let mut client_session = sess.services.model_client.new_session();
-    let compaction_response = loop {
+    let (compaction_response, summary_suffix) = loop {
         // Clone is required because of the loop
         let mut turn_input = history
             .clone()
@@ -339,13 +354,22 @@ async fn run_compact_task_inner_impl(
         } else {
             fallback_instructions.clone()
         };
-        let prompt = Prompt {
+        let mut prompt = Prompt {
             input: turn_input,
             base_instructions,
             prompt_cache_ttl: turn_context.prompt_cache_ttl,
             cyber_access_program: turn_context.cyber_access_program,
             ..Default::default()
         };
+        // Keep the ordinary Responses prefix for a local summary. Incremental
+        // tool windows already carry their own declarations in the input.
+        if audit.cause.is_none()
+            && !turn_context.model_info().use_responses_lite
+            && !history.has_tool_declarations()
+        {
+            prompt.tools = step_context.tool_router.model_visible_specs();
+            prompt.parallel_tool_calls = true;
+        }
         let responses_metadata = sess
             .compaction_responses_metadata(&step_context, compaction_metadata)
             .await;
@@ -358,7 +382,7 @@ async fn run_compact_task_inner_impl(
                 &mut client_session,
                 &responses_metadata,
                 &prompt,
-                compaction_metadata.phase(),
+                audit,
             )
             .await;
             if budget_audio
@@ -377,12 +401,21 @@ async fn run_compact_task_inner_impl(
             break result;
         };
 
-        match attempt_result {
-            Ok(response) => {
-                break response;
-            }
+        let may_fallback = audit.cause.is_none() && !prompt.tools.is_empty();
+        let cause = match attempt_result {
+            Ok(response) => match fallback::validate(&response.output) {
+                Ok(summary) => break (response, summary),
+                Err(reason) if may_fallback => reason,
+                Err(reason) => {
+                    audit.rejection = Some(reason);
+                    return Err(CodexErr::InvalidRequest(format!(
+                        "Local compaction failed ({reason}). No valid summary was returned. Conversation history was preserved."
+                    )));
+                }
+            },
+            Err(e) if may_fallback && fallback::tool_parameter_rejected(&e) => "tool_parameter",
             Err(e) if matches!(e.details(), CodexErrorDetails::ContextWindowExceeded) => {
-                if turn_input_len > 1 {
+                if turn_input_len > 1 + usize::from(audit.cause.is_some()) {
                     // Trim from the beginning to preserve cache (prefix-based) and keep recent messages intact.
                     error!(
                         "Context window exceeded while compacting; removing oldest history item. Error: {e}"
@@ -405,22 +438,50 @@ async fn run_compact_task_inner_impl(
                 )
                 .or_cancel(&step_context.turn_cancellation)
                 .await??;
+                continue;
             }
-        }
+        };
+        // Retry against the original, private input. Never append the rejected
+        // output or its unanswered calls to either the retry or live history.
+        audit.cause = Some(cause);
+        audit.emit(
+            &turn_context,
+            compaction_metadata.phase(),
+            "fallback_started",
+            None,
+        );
+        client_session.discard_websocket_continuation("invalid_compaction_summary");
+        let reminder = RenderedFragment::new(
+            "user",
+            AnnotatedContent::text(
+                fallback::REMINDER,
+                ContentItemKind("compaction.prompt".to_string()),
+                ContentItemMetadata::harness(),
+            ),
+        );
+        history.record_items(
+            &[reminder.into()],
+            turn_context.model_info().truncation_policy.into(),
+        );
     };
 
+    if !matches!(compaction_metadata.phase(), CompactionPhase::PostTurn) {
+        for item in compaction_response.output {
+            sess.record_annotated_conversation_items(
+                &turn_context,
+                turn_context.model_info(),
+                vec![ResponseItemEnvelope {
+                    item,
+                    metadata: Some(CodexHarnessMetadata {
+                        compaction_output: true,
+                        ..Default::default()
+                    }),
+                }],
+            )
+            .await;
+        }
+    }
     let history_snapshot = sess.clone_history().await;
-    let summary_suffix = if matches!(compaction_metadata.phase(), CompactionPhase::PostTurn) {
-        get_last_assistant_message_from_turn(compaction_response.output.iter())
-            .filter(|summary| !summary.trim().is_empty())
-            .ok_or_else(|| {
-                CodexErr::Stream(
-                    "Post-turn compaction completed without an assistant summary".to_string(),
-                )
-            })?
-    } else {
-        get_last_assistant_message_from_turn(history_snapshot.raw_items()).unwrap_or_default()
-    };
     let summary_text = format!("{SUMMARY_PREFIX}\n{summary_suffix}");
 
     let mut new_history = build_compacted_history(&history_snapshot, &summary_text);
@@ -897,7 +958,7 @@ async fn drain_to_completed(
     client_session: &mut ModelClientSession,
     responses_metadata: &CodexResponsesMetadata,
     prompt: &Arc<Prompt>,
-    phase: CompactionPhase,
+    audit: &mut fallback::Audit,
 ) -> CodexResult<CompactionResponse> {
     let turn_context = step_context.turn.as_ref();
     let mut includes_reasoning = turn_context.model_info().use_responses_lite;
@@ -953,22 +1014,7 @@ async fn drain_to_completed(
                 usage_metadata,
                 ..
             }) => {
-                if !matches!(phase, CompactionPhase::PostTurn) {
-                    for item in std::mem::take(&mut output) {
-                        sess.record_annotated_conversation_items(
-                            turn_context,
-                            turn_context.model_info(),
-                            vec![ResponseItemEnvelope {
-                                item,
-                                metadata: Some(CodexHarnessMetadata {
-                                    compaction_output: true,
-                                    ..Default::default()
-                                }),
-                            }],
-                        )
-                        .await;
-                    }
-                }
+                audit.record_usage(token_usage.as_ref());
                 sess.record_observed_response_completed(
                     turn_context,
                     /*sampling_settings*/ None,
@@ -994,6 +1040,7 @@ async fn drain_to_completed(
             Ok(_) => continue,
             Err(e) => {
                 if let CodexErrorDetails::ResponseIncomplete(incomplete) = e.details() {
+                    audit.record_usage(incomplete.token_usage.as_ref());
                     sess.record_incomplete_response_usage(
                         turn_context,
                         /*sampling_settings*/ None,

@@ -51,6 +51,11 @@ static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod app_cmd;
 mod app_server_proxy;
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"),
+))]
+mod compact_update;
 mod config_override_args;
 mod daemon_install;
 mod daemon_telemetry;
@@ -111,9 +116,22 @@ use codex_protocol::user_input::UserInput;
 ///
 /// If no subcommand is specified, options will be forwarded to the interactive CLI.
 #[derive(Debug, Parser)]
+#[cfg_attr(
+    any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"),
+    ),
+    clap(version = compact_update::VERSION)
+)]
+#[cfg_attr(
+    not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"),
+    )),
+    clap(version)
+)]
 #[clap(
     author,
-    version,
     // If a sub‑command is given, ignore requirements of the default args.
     subcommand_negates_reqs = true,
     // The executable is sometimes invoked via a platform‑specific name like
@@ -184,10 +202,14 @@ enum Subcommand {
     /// Generate shell completion scripts.
     Completion(CompletionCommand),
 
-    /// Update Codex to the latest version.
-    ///
-    /// If automatic updates are enabled, this also updates the managed background
-    /// server. Restarting the server may interrupt active or queued work.
+    #[cfg_attr(
+        all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"),
+        doc = " Update the standalone Codex Compact binary from huwh/codex on Linux x86-64 (GNU)."
+    )]
+    #[cfg_attr(
+        not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")),
+        doc = " Update the standalone Codex Compact binary from huwh/codex on Apple Silicon."
+    )]
     Update,
 
     /// Diagnose local Codex installation, config, auth, and runtime health.
@@ -880,6 +902,17 @@ fn resolve_windows_update_command_from_path(
 }
 
 async fn run_update_command(root_config_overrides: &CliConfigOverrides) -> anyhow::Result<()> {
+    // Bypass both the official package managers and the daemon updater.
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"),
+    ))]
+    if cfg!(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"),
+    )) {
+        return compact_update::run();
+    }
     #[cfg(debug_assertions)]
     {
         let _ = root_config_overrides;
