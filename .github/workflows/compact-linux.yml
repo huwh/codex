@@ -1,0 +1,151 @@
+name: Codex Compact Linux
+on:
+  workflow_run:
+    workflows: ["Codex Compact"]
+    branches: [compact]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      prebuild:
+        description: Build alongside the ongoing Mac release and wait for its publication
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compact-linux-release
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: >-
+      github.repository == 'huwh/codex' &&
+      github.ref == 'refs/heads/compact' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        github.event.workflow_run.head_branch == 'compact'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      version: ${{ steps.plan.outputs.version }}
+      commit: ${{ steps.plan.outputs.commit }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - run: python3 -B -m unittest discover -s checks -p 'test*release.py' -v
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREBUILD: ${{ inputs.prebuild }}
+        run: python3 -B linux_release.py plan
+
+  build:
+    needs: check
+    if: needs.check.outputs.tag != ''
+    # Build against glibc 2.35 for systems including Debian 12.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 210
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      UPSTREAM: ${{ needs.check.outputs.commit }}
+      TAG: ${{ needs.check.outputs.tag }}
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      CARGO_PROFILE_RELEASE_LTO: 'false'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: '2'
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: openai/codex
+          ref: ${{ needs.check.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          path: .compact-ci
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
+      - name: Prepare the pinned GNU build
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          python3 -B .compact-ci/release.py prepare "$VERSION" "$UPSTREAM"
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends binutils pkg-config libcap-dev
+          df -h .
+      - uses: ./.github/actions/setup-rusty-v8
+        with:
+          target: x86_64-unknown-linux-gnu
+      - run: python3 .github/scripts/prebuilt_v8_source.py
+      - name: Build the standalone executable
+        working-directory: codex-rs
+        run: |
+          set -euo pipefail
+          toolchain=$(python3 -c "import tomllib; print(tomllib.load(open('rust-toolchain.toml','rb'))['toolchain']['channel'])")
+          rustup toolchain install "$toolchain" --profile minimal
+          export RUSTUP_TOOLCHAIN="$toolchain" STABLE_GIT_COMMIT="$UPSTREAM"
+          echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
+          rustc -vV | grep -Fx 'host: x86_64-unknown-linux-gnu'
+          cargo build --locked --release -p codex-cli --bin codex
+          install -Dm755 target/release/codex ../bundle/codex-compact
+      - name: Verify and package the tested Linux binary
+        run: |
+          set -euo pipefail
+          export COMPACT_BIN="$PWD/bundle/codex-compact"
+          "$COMPACT_BIN" --version | grep -Fx "codex-cli $VERSION+compact.${TAG##*.}"
+          "$COMPACT_BIN" update --help | grep -F 'huwh/codex'
+          python3 -B .compact-ci/checks/test_update.py
+          python3 -B .compact-ci/checks/run_suite.py
+          cp LICENSE NOTICE bundle/
+          printf '\nUnofficial Codex Compact %s. Local compaction and manual updates were modified.\n' "$TAG" >> bundle/NOTICE
+          tar --mtime=@0 --owner=0 --group=0 --numeric-owner -czf codex-compact-x86_64-unknown-linux-gnu.tar.gz -C bundle codex-compact LICENSE NOTICE
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: linux-x64
+          path: codex-compact-x86_64-unknown-linux-gnu.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+      UPSTREAM: ${{ needs.check.outputs.commit }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: linux-x64
+          path: dist
+      - name: Wait for the matching release when started in parallel
+        if: inputs.prebuild
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for attempt in {1..90}; do
+            if [[ "$(gh api repos/huwh/codex/releases/latest --jq .tag_name)" == "$TAG" ]]; then
+              break
+            fi
+            echo "Waiting for $TAG (attempt $attempt)"
+            sleep 60
+          done
+      - name: Append Linux assets to the verified macOS release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B linux_release.py publish
