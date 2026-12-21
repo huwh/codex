@@ -42,6 +42,8 @@ install -Dm755 codex-compact "$HOME/.local/bin/codex-compact"
 
 Keep the executable separate from `codex`. For clients with a restricted PATH, specify the absolute path to `codex-compact`.
 
+The archive ships the CLI and license notices only. Sandboxed Linux commands require user namespaces and a compatible `bwrap` on PATH or a trusted `codex-resources/bwrap` beside the real executable. The updater only replaces the CLI. Verify the sandbox independently with `codex-compact sandbox -- /usr/bin/printf OK`.
+
 ## Manual updates
 
 Run `./codex-compact update` to check this fork. The updater downloads the latest platform manifest over HTTPS, compares the upstream version and patch revision numerically, and fetches the exact tagged archive for a newer release. It checks length, SHA-256, architecture, the reported version and, on macOS, the local code signature before renaming the staged executable over itself. Only the named executable is extracted. The running CLI and background services are not restarted. A failed check leaves the installed binary intact.
